@@ -1,0 +1,115 @@
+name: Deploy Kafka + consumers to EC2
+
+# Cada push a main: construye la imagen de los consumers, la sube a GHCR y en la EC2
+# levanta (o actualiza) Kafka, Kafka UI y los 3 consumers con docker compose.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {} # botón "Run workflow" para redesplegar sin hacer un commit
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: vicente-palacios/tcgstore-consumers
+  APP_DIR: /home/ec2-user/tcgstore-kafka
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 1. Comprobación rápida: dependencias exactas y sintaxis de los 3 consumers
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Check consumers
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+
+      # 2. Imagen de los consumers -> GHCR
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push consumers image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+      # 3. Copiar docker-compose.yml a la EC2
+      - name: Copy docker-compose.yml to EC2
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ vars.TARGET_HOST_IP }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: docker-compose.yml
+          target: ${{ env.APP_DIR }}
+
+      # 4. Levantar todo en la EC2 (idempotente: se puede ejecutar las veces que sea)
+      - name: Deploy on EC2
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          GH_CR_PAT: ${{ secrets.GH_CR_PAT }}
+          GH_ACTOR: ${{ github.actor }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          APP_DIR: ${{ env.APP_DIR }}
+        with:
+          host: ${{ vars.TARGET_HOST_IP }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          port: 22
+          envs: DATABASE_URL,GH_CR_PAT,GH_ACTOR,IMAGE,APP_DIR
+          script: |
+            set -e
+
+            # --- Docker (normalmente ya lo instaló el deploy del BFF) ---
+            if ! command -v docker &> /dev/null; then
+              sudo dnf install -y docker
+              sudo systemctl enable --now docker
+              sudo usermod -aG docker ec2-user
+            fi
+
+            # --- Plugin "docker compose" (Amazon Linux 2023 no lo trae) ---
+            if ! sudo docker compose version &> /dev/null; then
+              echo "Instalando docker compose..."
+              sudo mkdir -p /usr/local/lib/docker/cli-plugins
+              sudo curl -fsSL "https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-$(uname -m)" \
+                -o /usr/local/lib/docker/cli-plugins/docker-compose
+              sudo chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+            fi
+
+            cd "$APP_DIR"
+
+            # --- Secretos: archivo .env solo legible por ec2-user (nunca en git) ---
+            umask 077
+            printf 'DATABASE_URL=%s\n' "$DATABASE_URL" > .env
+
+            # --- Red compartida con el BFF ---
+            sudo docker network inspect tcgstore-net > /dev/null 2>&1 || sudo docker network create tcgstore-net
+
+            # --- Descargar imágenes y levantar ---
+            echo "$GH_CR_PAT" | sudo docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+            export CONSUMERS_IMAGE="$IMAGE"
+            sudo -E docker compose pull
+            sudo -E docker compose up -d --remove-orphans
+            sudo docker image prune -f
+
+            sleep 5
+            sudo docker compose ps

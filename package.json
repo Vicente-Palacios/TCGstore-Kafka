@@ -1,0 +1,19 @@
+{
+  "name": "tcgstore-kafka-consumers",
+  "version": "1.0.0",
+  "description": "TCG Store: consumers Node.js del tópico de compras (Kafka en EC2)",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "pago-cobro": "node src/pago-cobro.js",
+    "pago-inventario": "node src/pago-inventario.js",
+    "logs": "node src/logs.js",
+    "test": "node test/pagos.test.js",
+    "check": "node --check src/kafka.js && node --check src/db.js && node --check src/estado.js && node --check src/pago-cobro.js && node --check src/pago-inventario.js && node --check src/logs.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-lambda": "3.1162.0",
+    "kafkajs": "2.2.4",
+    "pg": "8.23.1"
+  }
+}

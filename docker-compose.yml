@@ -1,0 +1,126 @@
+# TCG Store — Kafka (modo KRaft, sin ZooKeeper), Kafka UI y los 3 consumers Node.js.
+# Corre en la MISMA EC2 que la API (BFF), en la red de Docker "tcgstore-net" que comparten:
+# el BFF publica en kafka:9092 y nadie fuera de la EC2 puede llegar al broker (puerto no publicado).
+#
+# Basado en el docker-compose de la guía de Kafka del curso (apache/kafka 3.7.0, KRaft, 2 particiones),
+# con estos cambios para AWS:
+#   - ADVERTISED_LISTENERS = kafka:9092 (nombre del contenedor en la red de Docker, no localhost)
+#   - memoria limitada (la EC2 comparte RAM con la API Spring Boot)
+#   - el tópico "compras" lo crea el servicio kafka-init al arrancar
+#   - Kafka UI solo escucha en 127.0.0.1 de la EC2: se abre con un túnel SSH (ver README)
+
+services:
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 2
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    healthcheck:
+      # La herramienta de diagnóstico usa poca memoria (no hereda los 512 MB del broker).
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 12
+      start_period: 20s
+    mem_limit: 900m
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Crea el tópico "compras" (2 particiones, como la guía) una sola vez; si ya existe no hace nada.
+  kafka-init:
+    image: apache/kafka:3.7.0
+    container_name: kafka-init
+    depends_on:
+      kafka: { condition: service_healthy }
+    environment:
+      KAFKA_HEAP_OPTS: "-Xmx64m"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic compras --partitions 2 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic compras
+    restart: "no"
+    logging: *logging
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:8080:8080" # solo desde la propia EC2 (túnel SSH), nunca abierto a internet
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "tcgstore"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:9092"
+      DYNAMIC_CONFIG_ENABLED: "false"
+      JAVA_OPTS: "-Xmx256m"
+    mem_limit: 450m
+    logging: *logging
+
+  # Los 3 consumers usan la MISMA imagen (este repo); cambia el script y el grupo de Kafka.
+  consumer-pago-cobro:
+    image: ${CONSUMERS_IMAGE:-ghcr.io/vicente-palacios/tcgstore-consumers:latest}
+    container_name: consumer-pago-cobro
+    command: ["node", "src/pago-cobro.js"]
+    restart: unless-stopped
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    env_file: .env # DATABASE_URL (lo escribe el deploy desde GitHub Secrets; no está en git)
+    environment:
+      KAFKA_BROKERS: "kafka:9092"
+      KAFKA_TOPIC: "compras"
+      KAFKA_GROUP_ID: "pagos-cobro"
+    mem_limit: 160m
+    logging: *logging
+
+  consumer-pago-inventario:
+    image: ${CONSUMERS_IMAGE:-ghcr.io/vicente-palacios/tcgstore-consumers:latest}
+    container_name: consumer-pago-inventario
+    command: ["node", "src/pago-inventario.js"]
+    restart: unless-stopped
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    env_file: .env
+    environment:
+      KAFKA_BROKERS: "kafka:9092"
+      KAFKA_TOPIC: "compras"
+      KAFKA_GROUP_ID: "pagos-inventario"
+    mem_limit: 160m
+    logging: *logging
+
+  consumer-logs:
+    image: ${CONSUMERS_IMAGE:-ghcr.io/vicente-palacios/tcgstore-consumers:latest}
+    container_name: consumer-logs
+    command: ["node", "src/logs.js"]
+    restart: unless-stopped
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    environment:
+      KAFKA_BROKERS: "kafka:9092"
+      KAFKA_TOPIC: "compras"
+      KAFKA_GROUP_ID: "logs"
+      AWS_REGION: "us-east-1"
+      LOG_LAMBDA_NAME: "purchase-logger"
+    mem_limit: 160m
+    logging: *logging
+
+networks:
+  default:
+    name: tcgstore-net
+    external: true # la crea el deploy (y el deploy del BFF) con: docker network create tcgstore-net
