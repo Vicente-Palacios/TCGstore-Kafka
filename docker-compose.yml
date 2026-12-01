@@ -86,6 +86,7 @@ services:
       KAFKA_BROKERS: "kafka:9092"
       KAFKA_TOPIC: "compras"
       KAFKA_GROUP_ID: "pagos-cobro"
+      PAYMENT_LIMIT: "10000" # monto maximo (USD) que aprueba la pasarela simulada
     mem_limit: 160m
     logging: *logging
 
