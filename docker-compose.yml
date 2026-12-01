@@ -86,6 +86,7 @@ services:
       KAFKA_BROKERS: "kafka:9092"
       KAFKA_TOPIC: "compras"
       KAFKA_GROUP_ID: "pagos-cobro"
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
       PAYMENT_LIMIT: "10000" # monto maximo (USD) que aprueba la pasarela simulada
     mem_limit: 160m
     logging: *logging
@@ -102,6 +103,7 @@ services:
       KAFKA_BROKERS: "kafka:9092"
       KAFKA_TOPIC: "compras"
       KAFKA_GROUP_ID: "pagos-inventario"
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
     mem_limit: 160m
     logging: *logging
 
@@ -116,6 +118,7 @@ services:
       KAFKA_BROKERS: "kafka:9092"
       KAFKA_TOPIC: "compras"
       KAFKA_GROUP_ID: "logs"
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
       AWS_REGION: "us-east-1"
       LOG_LAMBDA_NAME: "purchase-logger"
     mem_limit: 160m
